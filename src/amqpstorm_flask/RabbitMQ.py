@@ -35,6 +35,8 @@ class RabbitMQ:
             mq_exchange=None,
             logger=None
     ):
+        # Set before init_app, which can already start consumers. Once True nothing reconnects or (re)starts consuming.
+        self._stopping = False
         self.mq_url = mq_url
         self.mq_exchange = mq_exchange
         self.logger = logger
@@ -58,6 +60,7 @@ class RabbitMQ:
         self._publish_lock = threading.Lock()
         self._consumer_channels_lock = threading.Lock()
         self._consumer_channels = []
+        self._consumer_threads = set()
         self._exchange_declared = set()
 
     def init_app(
@@ -155,6 +158,8 @@ class RabbitMQ:
             self._validate_channel_connection()
 
     def _validate_channel_connection(self):
+        if self._stopping:
+            return
         if not self._reconnect_lock.acquire(blocking=False):
             return
         try:
@@ -315,9 +320,20 @@ class RabbitMQ:
             if enabled_queues is None or queue in enabled_queues:
                 @wraps(f)
                 def new_consumer():
+                    if self._stopping:
+                        return
+                    with self._consumer_channels_lock:
+                        self._consumer_threads.add(threading.current_thread())
+                    try:
+                        _consume_loop()
+                    finally:
+                        with self._consumer_channels_lock:
+                            self._consumer_threads.discard(threading.current_thread())
+
+                def _consume_loop():
                     backoff = 1
                     max_backoff = int(getenv("MQ_MAX_CONSUMER_BACKOFF", 60))
-                    while True:
+                    while not self._stopping:
                         consumer_channel = None
                         try:
                             self._locked_channel_validation()
@@ -358,11 +374,17 @@ class RabbitMQ:
                                 )
                             self.logger.info(f"Start consuming queue {queue}")
                             backoff = 1
+                            if self._stopping:
+                                # stop() ran while this channel was being set up, it did not see it
+                                consumer_channel.close()
+                                break
                             consumer_channel.start_consuming()
                         except Exception as ex:
                             with self._consumer_channels_lock:
                                 if consumer_channel in self._consumer_channels:
                                     self._consumer_channels.remove(consumer_channel)
+                            if self._stopping:
+                                return
                             if int(getenv("AMQP_STORM_APSCHEDULER", 1)) == 1:
                                 self.logger.error(
                                     f"An error occurred while consuming queue {queue}: {str(ex)}, apscheduler will try to restart it every 5 seconds"
@@ -389,13 +411,38 @@ class RabbitMQ:
 
         return decorator
 
-    def stop(self):
-        self.scheduler.shutdown()
+    def stop(self, timeout: float = 10.0, close_connection: bool = True):
+        """Stop consuming, wait for the consumers to finish their current message and close the connection.
+
+        Safe to call from another thread, e.g. a gunicorn worker_exit hook. Without it the consumer
+        jobs stay blocked in start_consuming and the interpreter waits for them forever at exit.
+
+        Args:
+            timeout: seconds to wait for the consumers to finish their current message.
+            close_connection: False keeps the connection open, e.g. to publish a last batch, call close() after.
+        """
+        self._stopping = True
+        # wait=False: the consumer jobs are still running, waiting for them here would block forever
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
         with self._consumer_channels_lock:
-            for ch in self._consumer_channels:
-                try:
-                    if ch and not ch.is_closed:
-                        ch.stop_consuming()
-                except Exception:
-                    pass
+            channels = list(self._consumer_channels)
+            threads = list(self._consumer_threads)
+        for ch in channels:
+            try:
+                if ch and not ch.is_closed:
+                    ch.stop_consuming()
+            except Exception as ex:
+                if self.logger:
+                    self.logger.warning(f"Stopping consumer channel failed: {ex}")
+        deadline = time() + timeout
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(max(0.0, deadline - time()))
+        if close_connection:
+            self.close()
+
+    def close(self):
+        """Close the connection and all channels."""
+        self._stopping = True
         self._close_connection()

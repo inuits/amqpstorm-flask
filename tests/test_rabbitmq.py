@@ -18,6 +18,8 @@ def _make_rabbit():
         rabbit._publish_lock = threading.Lock()
         rabbit._consumer_channels_lock = threading.Lock()
         rabbit._consumer_channels = []
+        rabbit._consumer_threads = set()
+        rabbit._stopping = False
         rabbit._exchange_declared = set()
         rabbit.scheduler = MagicMock()
         rabbit.exchange_params = MagicMock()
@@ -237,6 +239,8 @@ class TestPerConsumerChannels(TestCase):
         rabbit._publish_lock = threading.Lock()
         rabbit._consumer_channels_lock = threading.Lock()
         rabbit._consumer_channels = []
+        rabbit._consumer_threads = set()
+        rabbit._stopping = False
         rabbit._exchange_declared = set()
         rabbit.scheduler = MagicMock()
         rabbit.exchange_params = MagicMock()
@@ -318,6 +322,8 @@ class TestNewConsumerNoRecursion(TestCase):
         rabbit._publish_lock = threading.Lock()
         rabbit._consumer_channels_lock = threading.Lock()
         rabbit._consumer_channels = []
+        rabbit._consumer_threads = set()
+        rabbit._stopping = False
         rabbit._exchange_declared = set()
         rabbit.scheduler = MagicMock()
         rabbit.exchange_params = MagicMock()
@@ -636,3 +642,103 @@ class TestScheduledValidationLocking(TestCase):
 
         scheduled = [c.args[0] for c in rabbit.scheduler.add_job.call_args_list]
         self.assertIn(rabbit._locked_channel_validation, scheduled)
+
+
+class _BlockingChannel:
+    """Consumer channel whose start_consuming blocks until stop_consuming, like amqpstorm"""
+
+    def __init__(self):
+        self.is_closed = False
+        self.consumer_tags = ["tag"]
+        self.exchange = MagicMock()
+        self.queue = MagicMock()
+        self.basic = MagicMock()
+        self.consuming = threading.Event()
+        self._stop = threading.Event()
+
+    def start_consuming(self):
+        self.consuming.set()
+        self._stop.wait()
+
+    def stop_consuming(self):
+        self.consumer_tags = []
+        self._stop.set()
+
+    def close(self):
+        self.is_closed = True
+        self._stop.set()
+
+
+class TestGracefulStop(TestCase):
+    def _rabbit_with_running_consumer(self):
+        """A rabbit with a real BackgroundScheduler and one consumer job blocked in start_consuming"""
+        from datetime import datetime
+        from apscheduler.schedulers.background import BackgroundScheduler
+
+        rabbit = _make_rabbit()
+        rabbit.scheduler = BackgroundScheduler()
+        rabbit.scheduler.start()
+        self.addCleanup(lambda: rabbit.scheduler.running and rabbit.scheduler.shutdown(wait=False))
+        conn = MagicMock(is_closed=False)
+        channel = _BlockingChannel()
+        conn.channel.return_value = channel
+        rabbit.connection = conn
+        rabbit.channel = MagicMock(is_closed=False)
+        rabbit._validate_channel_connection = MagicMock()  # keeps the mocked connection
+
+        with patch.dict("os.environ", {"AMQP_STORM_APSCHEDULER": "1"}):
+            rabbit.queue(routing_key="key", queue_name="q")(lambda message: None)
+        rabbit.scheduler.get_jobs()[0].modify(next_run_time=datetime.now())
+        self.assertTrue(channel.consuming.wait(5), "consumer did not start")
+        return rabbit, conn
+
+    def test_stop_returns_while_a_consumer_job_is_running(self):
+        rabbit, conn = self._rabbit_with_running_consumer()
+
+        stopper = threading.Thread(target=rabbit.stop, kwargs={"timeout": 5}, daemon=True)
+        stopper.start()
+        stopper.join(10)
+
+        self.assertFalse(stopper.is_alive(), "stop() hangs on the running consumer job")
+        self.assertEqual(rabbit._consumer_threads, set())
+        self.assertFalse(rabbit.scheduler.running)
+        conn.close.assert_called_once()
+
+    def test_consumer_does_not_consume_again_after_stop(self):
+        rabbit, conn = self._rabbit_with_running_consumer()
+
+        rabbit.stop(timeout=5)
+
+        conn.channel.assert_called_once()
+
+    def test_stop_can_keep_the_connection_open(self):
+        rabbit, conn = self._rabbit_with_running_consumer()
+
+        rabbit.stop(timeout=5, close_connection=False)
+
+        conn.close.assert_not_called()
+        self.assertIs(rabbit.connection, conn)
+        rabbit.close()
+        conn.close.assert_called_once()
+
+    @patch("amqpstorm_flask.RabbitMQ.UriConnection")
+    def test_no_reconnect_once_stopping(self, mock_uri_conn):
+        rabbit = _make_rabbit()
+        rabbit._stopping = True
+
+        rabbit._validate_channel_connection()
+
+        mock_uri_conn.assert_not_called()
+        self.assertIsNone(rabbit.connection)
+
+    def test_consumer_job_does_nothing_once_stopping(self):
+        rabbit = _make_rabbit()
+        rabbit._stopping = True
+        rabbit.connection = MagicMock(is_closed=False)
+
+        with patch.dict("os.environ", {"AMQP_STORM_APSCHEDULER": "1"}):
+            rabbit.queue(routing_key="key", queue_name="q")(lambda message: None)
+        new_consumer = rabbit.scheduler.add_job.call_args[0][0]
+        new_consumer()
+
+        rabbit.connection.channel.assert_not_called()

@@ -112,6 +112,27 @@ def health_check():
     return {"status": "error", "message": message}, 503
 ```
 
+### Graceful Shutdown
+
+The consumers run as APScheduler jobs that block in `start_consuming`, and Python waits for those threads when it exits. Call `stop()` when the process stops, or it only ends when it gets killed:
+
+```python
+mq.stop()  # stop consuming, let the consumers finish their current message, close the connection
+```
+
+`stop(timeout=10)` waits at most `timeout` seconds for the consumers. Use `stop(close_connection=False)` to publish something last on the open connection, then `close()`.
+
+With gunicorn, call it from the `worker_exit` hook in your gunicorn config. An `atexit` handler runs too late, after Python waited for the consumer threads:
+
+```python
+import sys
+
+def worker_exit(server, worker):
+    app_module = sys.modules.get("app")
+    if app_module is not None:
+        app_module.mq.stop()
+```
+
 ## Advanced Queue Configuration
 
 The `@mq.queue` decorator supports several parameters:
